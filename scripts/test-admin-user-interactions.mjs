@@ -95,7 +95,10 @@ assert.match(source.slice(source.indexOf('function renderLoginState()'),source.i
 // login; never re-create, loop, or retry the database daily allowance.
 const recoveryCalls=[];
 let replies=[];
-const recovery=vm.createContext({fetch:async(url,options)=>{recoveryCalls.push(JSON.parse(options.body));return replies.shift();}});
+let verifiedEmail='',responseCurrent=true;
+const recovery=vm.createContext({fetch:async(url,options)=>{recoveryCalls.push(JSON.parse(options.body));return replies.shift();},
+ normalizeEmail:email=>String(email||'').trim().toLowerCase(),
+ accountTransport:{validated:()=>Boolean(verifiedEmail),email:()=>verifiedEmail,responseCurrent:()=>responseCurrent}});
 recovery.accountFetch=(...args)=>recovery.fetch(...args);
 vm.runInContext(section('async function requestAccountLogin(', 'async function restoreCloudState(')+section('async function calendarLoadResponseIsRetryable(', 'function cloudCalendarEventRange('),recovery);
 const reply=(status,payload={})=>({status,ok:status===200,clone:()=>({json:async()=>payload})});
@@ -113,4 +116,20 @@ assert.equal((await recovery.requestAccountLogin({action:'login',mode:'create'})
 assert.equal(recoveryCalls.length,2);
 recoveryCalls.length=0;replies=[reply(503)];
 await recovery.requestAccountLogin({action:'login',mode:'login'});assert.equal(recoveryCalls.length,1);
+const resourceLimit=()=>({status:503,ok:false,clone:()=>({text:async()=>'<h1>Worker exceeded resource limits</h1>'})});
+const workspaceLogin={action:'login',mode:'login',email:'fixture@example.test',password:'fixture',newPassword:'fixture'};
+recoveryCalls.length=0;replies=[resourceLimit()];
+await recovery.requestAccountLogin(workspaceLogin);
+assert.equal(recoveryCalls.length,1,'a failed authentication request must not be replayed');
+verifiedEmail=workspaceLogin.email;
+recoveryCalls.length=0;replies=[resourceLimit(),reply(200)];
+assert.equal((await recovery.requestAccountLogin(workspaceLogin)).status,200);
+assert.deepEqual(recoveryCalls[1],{action:'login',mode:'login',email:workspaceLogin.email,responseMode:'fast',allowInlineBuild:false});
+recoveryCalls.length=0;replies=[resourceLimit(),resourceLimit()];
+assert.equal((await recovery.requestAccountLogin(workspaceLogin)).status,503);
+assert.equal(recoveryCalls.length,2,'retry the workspace only once');
+responseCurrent=false;
+recoveryCalls.length=0;replies=[resourceLimit()];
+await recovery.requestAccountLogin(workspaceLogin);
+assert.equal(recoveryCalls.length,1,'an account transition must cancel recovery');
 console.log('Signup recovery passed one login-only retry, no repeat creation and no database-limit retries.');

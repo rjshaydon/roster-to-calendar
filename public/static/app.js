@@ -17851,6 +17851,16 @@ async function loginWithEmail(email, password, options = {}) {
 async function requestAccountLogin(payload) {
   const send = body => accountFetch("/api/state", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const response = await send(payload);
+  // Password or passkey verification can succeed before Cloudflare interrupts
+  // the separate workspace load. Retry that load once using the issued cookie.
+  if (payload.action === "login" && response.status === 503
+      && accountTransport.validated() && accountTransport.email() === normalizeEmail(payload.email)
+      && accountTransport.responseCurrent(response)
+      && /Worker exceeded resource limits|Error 1102/i.test(await response.clone().text().catch(() => ""))
+      && accountTransport.responseCurrent(response)) {
+    const { password, newPassword, ...workspace } = payload;
+    return send({ ...workspace, mode: "login", responseMode: "fast", allowInlineBuild: false });
+  }
   // A Worker may stop after account creation committed. Recover by logging
   // in once, never by repeating creation or bypassing a database allowance.
   if (payload.action === "login" && payload.mode === "create" && response.status === 503
