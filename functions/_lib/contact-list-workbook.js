@@ -11,7 +11,6 @@ const SHIFTS = ["AM", "PM", "Night"];
 export async function extractMmcDoctorContactsFromWorkbook(bytes, { providerModifiedAt = "" } = {}) {
   const values = await readTargetCells(bytes, { sheetName: MMC_TARGET_SHEET, maxRow: 42, maxColumn: 8 });
   const sourceDate = sourceDateFromLabel(values?.[1]?.[3]);
-  if (!sourceDate) throw new Error("The date in SHIFT ALLOCATIONS!D2 could not be read.");
 
   const contacts = [];
   for (const [area, firstRow, lastRow] of SECTIONS) {

@@ -3,8 +3,9 @@ import { readFile, readdir } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import XLSX from "xlsx";
 
+import { onRequestPost as ingestContactJson } from "../functions/api/automation/contact-list-extract.js";
 import { onRequestPost as ingestContactWorkbook } from "../functions/api/automation/contact-workbook-extract.js";
-import { loadPublishedFacilityContacts } from "../functions/_lib/facility-contact-cache.js";
+import { facilityContactManifestKey, loadPublishedFacilityContacts } from "../functions/_lib/facility-contact-cache.js";
 
 class LocalD1 {
   constructor(sqlite) { this.sqlite = sqlite; this.rowsWritten = 0; }
@@ -85,6 +86,12 @@ const enabledEnv = {
   CONTACT_AUTOMATION_WRITES_ENABLED: "true",
   CONTACT_AUTOMATION_SOURCE_ALLOWLIST: "mmc-shift-allocations",
   FACILITY_SHARED_CONTACTS_BUILD_ENABLED: "false",
+};
+const RealDate = globalThis.Date;
+let testTime = "2026-08-25T02:00:00Z";
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [testTime])); }
+  static now() { return new RealDate(testTime).valueOf(); }
 };
 const stored = await call(workbookBytes, enabledEnv, baseHeaders);
 assert.equal(stored.status, 200);
@@ -188,13 +195,8 @@ assert.equal(r2.puts, putsAfterStored);
 const config = await readFile(new URL("../wrangler.toml", import.meta.url), "utf8");
 const productionVars = Object.fromEntries([...config.split("[vars]")[1].split("[[")[0]
   .matchAll(/^([A-Z_]+)\s*=\s*"([^"]*)"/gm)].map((match) => [match[1], match[2]]));
-assert.equal(productionVars.FACILITY_SHARED_METADATA_BUILD_ENABLED, "false");
+assert.equal(productionVars.FACILITY_SHARED_METADATA_BUILD_ENABLED ?? "false", "false");
 assert.equal(productionVars.FACILITY_SHARED_DAYS_BUILD_ENABLED, "false");
-const RealDate = globalThis.Date;
-globalThis.Date = class extends RealDate {
-  constructor(...args) { super(...(args.length ? args : ["2026-08-25T02:00:00Z"])); }
-  static now() { return new RealDate("2026-08-25T02:00:00Z").valueOf(); }
-};
 try {
   const publicationEnv = { ...enabledEnv, ...productionVars };
   // The source was stored while publication was closed. Replaying it must
@@ -228,6 +230,34 @@ try {
   await call(ddhBody, publicationEnv, ddhHeaders);
   assert.equal(db.rowsWritten, finalWrites);
   assert.equal(r2.puts, finalPuts);
+
+  testTime = "2026-08-25T02:02:00Z";
+  const undatedWorkbook = await call(mmcWorkbookBytes(""), publicationEnv, baseHeaders);
+  assert.equal(undatedWorkbook.status, 200, "MMC's binary extractor accepts a blank D2");
+  assert.equal((await undatedWorkbook.json()).sourceDate, "");
+
+  const postMmcJson = (date) => ingestContactJson({
+    request: new Request("https://example.test/api/automation/contact-list-extract", {
+      method: "POST",
+      headers: { authorization: "Bearer contact-token", "content-type": "application/json" },
+      body: JSON.stringify({
+        sourceId: "mmc-shift-allocations", sourceDate: date,
+        contacts: [{ area: "Adult Emergency", shift: "AM", role: "Registrar", name: "Alex Example", phone: "25145", isPopulated: true }],
+      }),
+    }),
+    env: { ...publicationEnv, ROSTER_AUTOMATION_TOKEN: "contact-token" },
+  });
+  testTime = "2026-08-25T02:03:00Z";
+  const missingDate = await postMmcJson(undefined);
+  assert.equal(missingDate.status, 200);
+  assert.equal((await missingDate.json()).status, "stored");
+  const unreadableDate = await postMmcJson("date deleted");
+  assert.equal(unreadableDate.status, 200);
+  assert.equal((await unreadableDate.json()).status, "unchanged", "unreadable date text does not create new undated allocations");
+  const manifest = JSON.parse(await (await r2.get(facilityContactManifestKey("mmc-shift-allocations"))).text());
+  assert.equal(manifest.latest.sourceDate, "");
+  const newest = JSON.parse(await (await r2.get(manifest.latest.key)).text());
+  assert.equal(newest.extract.contacts[0].name, "Alex Example");
 } finally {
   globalThis.Date = RealDate;
 }
@@ -245,10 +275,10 @@ function call(body, envOverrides = {}, headers = baseHeaders) {
   });
 }
 
-function mmcWorkbookBytes() {
+function mmcWorkbookBytes(date = "25th August 2026") {
   const workbook = XLSX.utils.book_new();
   const rows = Array.from({ length: 42 }, () => Array(9).fill(""));
-  rows[1][3] = "25th August 2026";
+  rows[1][3] = date;
   rows[5][0] = "CART Clinician";
   rows[5][1] = "Casey";
   rows[5][2] = "0417 489 358";

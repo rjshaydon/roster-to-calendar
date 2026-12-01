@@ -6,10 +6,17 @@ import {
   contactAreaForSource,
   contactExtractHasExpired,
   contactsAfterShiftChange,
+  melbourneDateTime,
+  mmcContactRosterPeriods,
   normaliseContactListExtract,
   shouldCarryPreviousNightContacts,
   shouldUseCurrentExtractForPreviousNight,
 } from "../../public/static/contact-allocations.js";
+import {
+  inferMmcContactBlock,
+  loadMmcContactRosterComparison,
+  mmcContactBlockChangedForDate,
+} from "./mmc-contact-roster.js";
 
 const SCHEMA_VERSION = 1;
 
@@ -49,6 +56,7 @@ export async function publishFacilityContactExtract(r2, extractValue, metadata =
   // contact. Keep the published revision stable for the same allocation so a
   // metadata-only automation run performs no R2 writes.
   const revision = await digest(contactAllocationValue(extract));
+  if (sourceId === MMC_CONTACT_LIST_SOURCE_ID) return publishMmcContactExtract(r2, payload, revision, metadata);
   const objectKey = facilityContactObjectKey(sourceId, sourceDate, revision);
   const manifestKey = facilityContactManifestKey(sourceId);
   const currentObject = await readJsonObject(r2, manifestKey);
@@ -66,6 +74,76 @@ export async function publishFacilityContactExtract(r2, extractValue, metadata =
   await putJson(r2, manifestKey, manifest, { onlyIf: currentObject.etag ? { etagMatches: currentObject.etag } : { etagDoesNotMatch: "*" } });
   await recordContactSyncSuccess(r2,sourceId,sourceDate);
   return { ok: true, changed: true, revision };
+}
+
+async function publishMmcContactExtract(r2, payload, revision, metadata) {
+  const { sourceId, sourceDate, extract } = payload;
+  const now = new Date();
+  const today = melbourneDateTime(now).date;
+  const manifestKey = facilityContactManifestKey(sourceId);
+  const key = facilityContactObjectKey(sourceId, sourceDate || "undated", revision);
+  const providerModifiedAt = extract.providerModifiedAt || String(metadata.providerModifiedAt || "");
+  let objectStored = false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { data: current, etag } = await readJsonObject(r2, manifestKey);
+    const previous = current?.latest;
+    const dated = current?.dates?.[sourceDate];
+    let receivedAt = metadata.receivedAt || (dated?.revision === revision && dated.receivedAt) || now.toISOString();
+    const previousReceivedTime = Date.parse(previous?.receivedAt);
+    const modifiedTime = Date.parse(providerModifiedAt);
+    // A recently modified workbook can legitimately repeat an older extract
+    // that D1 already knows. A delayed retry of that extract has the old time.
+    if (Date.parse(receivedAt) <= previousReceivedTime && modifiedTime > previousReceivedTime && modifiedTime <= now.getTime()) {
+      receivedAt = now.toISOString();
+    }
+    if (previous?.revision === revision || Date.parse(receivedAt) <= previousReceivedTime) {
+      await recordContactSyncSuccess(r2, sourceId, previous.sourceDate);
+      return { ok: true, unchanged: true, revision };
+    }
+
+    const blocks = {};
+    // Ignore sheet date and non-allocations so a label change or an autosave
+    // cannot make untouched shift contacts look newly entered.
+    const contacts = contactAllocationValue(extract).contacts.filter((contact) => contact.isPopulated);
+    const groups = new Map(Object.keys(previous?.blocks || {}).map((block) => [block, []]));
+    for (const contact of contacts) {
+      const block = mmcBlockKey(contact.area, contact.shift);
+      const rows = groups.get(block) || [];
+      rows.push(contact);
+      groups.set(block, rows);
+    }
+    for (const [block, rows] of groups) {
+      const signature = await digest(rows);
+      blocks[block] = { signature, changedAt: previous?.blocks?.[block]?.signature === signature
+        ? previous.blocks[block].changedAt : receivedAt };
+    }
+
+    const pointer = { key, revision, providerModifiedAt, receivedAt };
+    const latest = { ...pointer, sourceDate, blocks };
+    const dates = Object.fromEntries(Object.entries(current?.dates || {})
+      .filter(([date]) => date <= today && !contactExtractHasExpired(date, now)));
+    if (sourceDate && sourceDate <= today && !contactExtractHasExpired(sourceDate, now)) dates[sourceDate] = pointer;
+    if (!objectStored && dated?.revision !== revision) {
+      await putJson(r2, key, payload);
+      objectStored = true;
+    }
+
+    const manifest = { schemaVersion: SCHEMA_VERSION, sourceId, dates, latest, revision: await digest({ sourceId, dates, latest }), publishedAt: now.toISOString() };
+    try {
+      const result = await putJson(r2, manifestKey, manifest, { onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" } });
+      if (result === null) continue;
+    } catch (error) {
+      if (/precondition|condition|412/i.test(error?.message || "")) continue;
+      throw error;
+    }
+    await recordContactSyncSuccess(r2, sourceId, sourceDate);
+    return { ok: true, changed: true, revision };
+  }
+  throw new Error("MMC contact publication changed during sync. The next scheduled extract can retry.");
+}
+
+function mmcBlockKey(area, shift) {
+  return `${area}|${shift}`;
 }
 
 export function contactAllocationValue(extractValue) {
@@ -123,7 +201,8 @@ export async function loadPublishedFacilityContacts(r2, { date, facilityKeys = [
   if (!manifest) return { status: "unavailable", reason: "no-extract" };
   const health=(await readJsonObject(r2,facilityContactHealthKey(sourceId))).data;
   const syncHealth={status:contactSyncHealth(health?.lastSuccessAt,now),lastSuccessAt:health?.lastSuccessAt||''};
-  const lastSourceDate=Object.keys(manifest.dates||{}).sort().at(-1)||health?.sourceDate||'';
+  const latest = sourceId === MMC_CONTACT_LIST_SOURCE_ID ? manifest.latest : null;
+  const lastSourceDate = latest?.sourceDate ?? (Object.keys(manifest.dates || {}).sort().at(-1) || health?.sourceDate || "");
   const entries = Object.entries(manifest.dates || {})
     .filter(([sourceDate]) => !contactExtractHasExpired(sourceDate, now))
     .sort(([a], [b]) => b.localeCompare(a));
@@ -135,41 +214,87 @@ export async function loadPublishedFacilityContacts(r2, { date, facilityKeys = [
     selected = date === today || date === yesterday.toISOString().slice(0, 10) ? entries.find(([sourceDate]) => sourceDate === today) : null;
     if (!selected) return { status: "not-current", sourceId, contacts: [], resolutions: [], syncHealth,lastSourceDate,revision: `not-current:${syncHealth.status}` };
   }
-  if (!selected) {
+  if (!selected && sourceId !== MMC_CONTACT_LIST_SOURCE_ID) {
     selected = entries.find(([sourceDate]) => shouldUseCurrentExtractForPreviousNight(sourceDate, date, now));
     carryMode = selected ? "current-for-previous" : "";
   }
-  if (!selected) {
+  if (!selected && sourceId !== MMC_CONTACT_LIST_SOURCE_ID) {
     selected = entries.find(([sourceDate]) => shouldCarryPreviousNightContacts(sourceDate, date, now));
     carryMode = selected ? "previous-night" : "";
   }
-  if (!selected) {
+  const { periods: replacedPeriods, contacts: inferred, unverifiedPeriods } = await loadInferredMmcContacts(r2, latest, { date, facilityKeys, now, datedPointer: selected?.[1] });
+  if (!selected && !inferred.length) {
     const fallback = entries[0];
-    return fallback ? { status: "not-current", revision: fallback[1].revision || "", sourceId, sourceDate: fallback[0], contacts: [], resolutions: [],syncHealth,lastSourceDate }
+    return fallback || latest ? {
+      status: "not-current", revision: latest ? `not-current:${latest.revision}:${unverifiedPeriods.join(",")}:${syncHealth.status}` : fallback[1].revision || "",
+      sourceId, sourceDate: latest?.sourceDate ?? fallback?.[0] ?? "", contacts: [], resolutions: [],
+      syncHealth, lastSourceDate, ...(unverifiedPeriods.length ? { unverifiedPeriods } : {}),
+    }
       : { status: "unavailable", reason: "no-extract",syncHealth,lastSourceDate,revision:`unavailable:${syncHealth.status}` };
   }
-  const [storedDate, pointer] = selected;
-  const payload = (await readJsonObject(r2, pointer.key)).data;
+  const pointer = selected?.[1] || latest;
+  const payload = selected ? (await readJsonObject(r2, pointer.key)).data : null;
   const extract = normaliseContactListExtract(payload?.extract);
-  if (!extract) return { status: "unavailable", reason: "object-missing",syncHealth,lastSourceDate,revision:`missing:${syncHealth.status}` };
+  if (!extract && !inferred.length) return { status: "unavailable", reason: "object-missing",syncHealth,lastSourceDate,revision:`missing:${syncHealth.status}` };
   const operationalExtract = carryMode ? normaliseContactListExtract({ ...extract, sourceDate: date, contacts: extract.contacts.filter((contact) => contact.shift === "Night") }) : extract;
   const allowedAreas = new Set(facilityKeys.map(contactAreaForSource).filter(Boolean));
-  const contacts = operationalExtract.contacts.filter((contact) => allowedAreas.has(contact.area));
-  const resolutionPayload = (await readJsonObject(r2, facilityContactResolutionKey(sourceId, operationalExtract.sourceDate))).data;
-  const visibleContacts = sourceId === VHH_CONTACT_LIST_SOURCE_ID || carryMode ? contacts : contactsAfterShiftChange(contacts, { date, now });
+  const contacts = (operationalExtract?.contacts || []).filter((contact) => allowedAreas.has(contact.area));
+  const resolutionDate = operationalExtract?.sourceDate || date;
+  const resolutionPayload = (await readJsonObject(r2, facilityContactResolutionKey(sourceId, resolutionDate))).data;
+  let visibleContacts = sourceId === VHH_CONTACT_LIST_SOURCE_ID || carryMode ? contacts : contactsAfterShiftChange(contacts, { date, now });
+  if (sourceId === MMC_CONTACT_LIST_SOURCE_ID && visibleContacts.some((contact) => contact.shift === "Night")) {
+    const local = melbourneDateTime(now);
+    if (date === local.date && local.hour < 23) visibleContacts = visibleContacts.filter((contact) => contact.shift !== "Night");
+  }
+  if (replacedPeriods.size) {
+    visibleContacts = [...visibleContacts.filter((contact) => !replacedPeriods.has(contact.shift)), ...inferred];
+  }
+  const visibleRevision = latest && replacedPeriods.size
+    ? [latest.sourceDate, unverifiedPeriods, visibleContacts.map((contact) => [contact.contactKey, contact.inferredRosterDate, contact.inferredReviewReason])]
+    : visibleContacts.map((contact) => contact.contactKey);
   return {
     status: "available",
     // Handover changes visibility even if the workbook hasn't changed. A token
     // refresh must deliver the newly visible Night block after 23:00.
-    revision: `${pointer.revision || ""}:${resolutionPayload?.revision || ""}:${await digest(visibleContacts.map((contact) => contact.contactKey))}:${syncHealth.status}`,
+    revision: `${pointer.revision || ""}:${resolutionPayload?.revision || ""}:${await digest(visibleRevision)}:${syncHealth.status}`,
     syncHealth,lastSourceDate,
     sourceId,
-    sourceDate: operationalExtract.sourceDate,
-    providerModifiedAt: extract.providerModifiedAt || pointer.providerModifiedAt || "",
-    receivedAt: pointer.receivedAt || "",
+    sourceDate: resolutionDate,
+    ...(replacedPeriods.size ? { worksheetDate: latest.sourceDate } : {}),
+    ...(unverifiedPeriods.length ? { unverifiedPeriods } : {}),
+    providerModifiedAt: (replacedPeriods.size ? latest : pointer).providerModifiedAt || extract?.providerModifiedAt || "",
+    receivedAt: (replacedPeriods.size ? latest : pointer).receivedAt || "",
     contacts: visibleContacts,
     resolutions: resolutionPayload?.resolutions || [],
   };
+}
+
+async function loadInferredMmcContacts(r2, latest, { date, facilityKeys, now, datedPointer }) {
+  const periods = new Set();
+  if (!latest?.key || latest.revision === datedPointer?.revision || facilityKeys.length !== 1) return { periods, contacts: [], unverifiedPeriods: [] };
+  const area = contactAreaForSource(facilityKeys[0]);
+  for (const shift of mmcContactRosterPeriods(date, now)) {
+    const changedAt = latest.blocks?.[mmcBlockKey(area, shift)]?.changedAt;
+    if ((!datedPointer?.receivedAt || Date.parse(changedAt) > Date.parse(datedPointer.receivedAt))
+      && mmcContactBlockChangedForDate(changedAt, date, shift, now)) periods.add(shift);
+  }
+  if (!periods.size) return { periods, contacts: [], unverifiedPeriods: [] };
+  const source = String(facilityKeys[0]).toLowerCase();
+  const [{ data: payload }, comparison] = await Promise.all([
+    readJsonObject(r2, latest.key),
+    loadMmcContactRosterComparison(r2, source, date),
+  ]);
+  const extract = payload?.extract?.sourceId === MMC_CONTACT_LIST_SOURCE_ID
+    ? normaliseContactListExtract({ ...payload.extract, sourceDate: date }) : null;
+  if (!extract || !comparison) return { periods, contacts: [], unverifiedPeriods: [...periods] };
+  const contacts = [];
+  const unverifiedPeriods = [];
+  for (const shift of periods) {
+    const block = inferMmcContactBlock(extract.contacts.filter((contact) => contact.area === area && contact.shift === shift), comparison, date, now);
+    contacts.push(...block.contacts);
+    if (!block.verified) unverifiedPeriods.push(shift);
+  }
+  return { periods, contacts, unverifiedPeriods };
 }
 
 function contactSourceForFacility(value) {

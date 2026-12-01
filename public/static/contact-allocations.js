@@ -1,3 +1,5 @@
+import { comparisonWorkingEvent } from "./comparison-policy.js";
+
 export const MMC_CONTACT_LIST_SOURCE_ID = "mmc-shift-allocations";
 export const DDH_CONTACT_LIST_SOURCE_ID = "ddh-daily-contact-sheet";
 export const VHH_CONTACT_LIST_SOURCE_ID = "vhh-shift-phone-allocations";
@@ -42,8 +44,10 @@ export function normaliseContactListExtract(payload) {
   }
   const validAreas = SOURCE_AREAS.get(sourceId);
   if (!validAreas || !Array.isArray(payload?.contacts)) return null;
-  const sourceDate = String(payload?.sourceDate || "").trim();
-  if (!isIsoDate(sourceDate) || payload.contacts.length > (sourceId === VHH_CONTACT_LIST_SOURCE_ID ? 13 : 240)) return null;
+  const suppliedDate = String(payload?.sourceDate || "").trim();
+  const sourceDate = isIsoDate(suppliedDate) ? suppliedDate : "";
+  if ((!sourceDate && sourceId !== MMC_CONTACT_LIST_SOURCE_ID)
+    || payload.contacts.length > (sourceId === VHH_CONTACT_LIST_SOURCE_ID ? 13 : 240)) return null;
   const contacts = payload.contacts.map((entry) => {
     const name = String(entry?.name || "").trim();
     return {
@@ -165,6 +169,18 @@ export function contactPeriodsAfterShiftChange(date, now = new Date()) {
 export function contactsAfterShiftChange(contacts = [], { date = "", now = new Date() } = {}) {
   const periods = contactPeriodsAfterShiftChange(date, now);
   return (contacts || []).filter((contact) => periods.has(String(contact?.shift || "")));
+}
+
+export function mmcContactRosterPeriods(date, now) {
+  const operationalDate = contactOperationalDate(now);
+  if (date > operationalDate || contactExtractHasExpired(date, now)) return new Set();
+  if (date < operationalDate) return new Set(["Night"]);
+  const periods = contactPeriodsAfterShiftChange(date, now);
+  const local = melbourneDateTime(now);
+  // On shift lists events by start date. The outgoing Night team is on the
+  // preceding date's roster until 09:00.
+  if (date === local.date && local.hour < 23) periods.delete("Night");
+  return periods;
 }
 
 // A night belongs to its 23:00 start date, including the following morning.
@@ -305,7 +321,10 @@ export function contactAllocationCandidates(assignments = [], contact, { now = n
 }
 
 export function attachContactAllocations(assignments = [], contacts = [], resolutions = [], { now = new Date() } = {}) {
+  const inferredRosterDate = contacts?.find((contact) => contact.inferredRosterDate)?.inferredRosterDate;
+  const inferredPeriods = inferredRosterDate ? mmcContactRosterPeriods(inferredRosterDate, now) : new Set();
   const available = coalesceRepeatedContactRows((contacts || []).filter((contact) => !isContactWorksheetHeader(contact)
+    && (!contact.inferredRosterDate || inferredPeriods.has(contact.shift))
     && ((contact?.isPopulated && /\p{L}/u.test(contact.name || "")) || isRoleOnlyServiceContact(contact)))
     .map((contact, index) => ({ ...contact, contactKey: String(contact.contactKey || contactResolutionKey("legacy", "", contact, index)) })), resolutions);
   // Never retain an allocation from a previous matching pass.
@@ -320,7 +339,8 @@ export function attachContactAllocations(assignments = [], contacts = [], resolu
     const stream = contactStream(contact.role);
     const allocation = { role: contact.role, phone: contact.phone, sourceName: contact.name,
       contactKey: contact.contactKey, matchMethod: candidate.method, confidenceScore: candidate.score,
-      uncertain: candidate.uncertain === true, matchReasons: candidate.reasons || [],
+      uncertain: candidate.uncertain === true || Boolean(contact.inferredRosterDate),
+      matchReasons: [...(candidate.reasons || []), ...(contact.inferredRosterDate ? ["Shift matched against the roster because the worksheet date could not be verified"] : [])],
       streamKey: stream.key, streamLabel: stream.label, rosterStreamKey: assignmentStreamKey(candidate.assignments[0]), ...evidence };
     for (const index of candidate.indexes) { usedIndexes.add(index); enriched[index].contactAllocation = allocation; }
     matched.add(contact.contactKey);
@@ -362,6 +382,11 @@ export function attachContactAllocations(assignments = [], contacts = [], resolu
       matchReasons: ["Manually confirmed for this contact sheet"], resolutionId: String(item.resolution.id || ""), resolutionRevision: Number(item.resolution.revision || 0) });
   }
   for (const contact of available) if (rejected.has(contact.contactKey) && !matched.has(contact.contactKey) && !reasons.has(contact.contactKey)) reasons.set(contact.contactKey, "Automatic suggestion rejected for this contact sheet");
+  for (const contact of available) {
+    if (contact.inferredReviewReason && !matched.has(contact.contactKey) && !reasons.has(contact.contactKey)) {
+      reasons.set(contact.contactKey, contact.inferredReviewReason);
+    }
+  }
 
   // Dedicated service phones keep their existing priority over ordinary rows.
   const serviceProposals = available.filter((contact) => !contact.name && isRoleOnlyServiceContact(contact) && !reasons.has(contact.contactKey))
@@ -446,7 +471,7 @@ export function attachContactAllocations(assignments = [], contacts = [], resolu
       reasons: [...candidate.reasons, "Remaining namesake after the other contact matched both roster stream and grade"] });
   }
 
-  const serviceContacts = available.filter((contact) => !matched.has(contact.contactKey) && isStandaloneServiceContact(contact));
+  const serviceContacts = available.filter((contact) => !matched.has(contact.contactKey) && !contact.inferredRosterDate && isStandaloneServiceContact(contact));
   const standaloneKeys = new Set(serviceContacts.map((contact) => contact.contactKey));
   return { assignments: enriched, matchedCount: matched.size,
     unmatched: available.filter((contact) => !matched.has(contact.contactKey) && !standaloneKeys.has(contact.contactKey)
@@ -539,6 +564,7 @@ export function assignmentMatchesContactContext(assignment, contact, now = new D
   if (!contact) return false;
   const source = String(assignment?.source || assignment?.person?.sourceType || "").trim().toUpperCase();
   if (contact.area !== contactAreaForSource(source)) return false;
+  if (contact.inferredRosterDate && !isMmcContactRosterEvent(assignment.event, source, contact.inferredRosterDate)) return false;
   if (contact.shift !== "Current") return contactRosterPeriod(assignment?.event, assignment?.period) === contact.shift;
   // VHH has one mutable list, not AM/PM/Night blocks. A sheet name can
   // attach only to an explicitly timed roster event that is active now.
@@ -550,6 +576,12 @@ export function assignmentMatchesContactContext(assignment, contact, now = new D
   const instant = `${current.date}T${String(current.hour).padStart(2, "0")}:${String(current.minute).padStart(2, "0")}`;
   return Boolean(start && end && start < end && start <= instant && instant < end
     && Date.parse(`${end}:00Z`) - Date.parse(`${start}:00Z`) <= 24 * 60 * 60 * 1000);
+}
+
+export function isMmcContactRosterEvent(event, facilityKey, date) {
+  return event?.allDay !== true && melbourneEventMinute(event?.start).slice(0, 10) === date
+    && Date.parse(event.end) > Date.parse(event.start)
+    && comparisonWorkingEvent(event, { facilityKey, includeClinicalSupport: false });
 }
 
 function melbourneEventMinute(value) {
@@ -760,7 +792,7 @@ function simplify(value) {
   return String(value || "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
-function addDays(date, days) {
+export function addDays(date, days) {
   if (!isIsoDate(date)) return "";
   const value = new Date(`${date}T12:00:00Z`);
   if (Number.isNaN(value.valueOf())) return "";
@@ -774,7 +806,7 @@ function isIsoDate(value) {
   return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
 }
 
-function melbourneDateTime(now) {
+export function melbourneDateTime(now) {
   const date = now instanceof Date ? now : new Date(now);
   if (Number.isNaN(date.valueOf())) return { date: "", hour: 0, minute: 0 };
   const values = Object.fromEntries(new Intl.DateTimeFormat("en-AU", {

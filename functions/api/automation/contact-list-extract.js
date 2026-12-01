@@ -2,6 +2,7 @@ import { ensureCalendarSchema, hasCalendarDb } from "../../_lib/d1-calendar.js";
 import { sha256Hex } from "../../_lib/automation-import.js";
 import {
   DDH_CONTACT_LIST_SOURCE_ID,
+  MMC_CONTACT_LIST_SOURCE_ID,
   VHH_CONTACT_LIST_SOURCE_ID,
   contactExtractHasExpired,
   contactOperationalDate,
@@ -29,7 +30,7 @@ export async function onRequestPost(context) {
       return Response.json({ error: "Contact-list extract is too large." }, { status: 413 });
     }
     let payload = await context.request.json();
-    if (["mmc-shift-allocations", VHH_CONTACT_LIST_SOURCE_ID].includes(String(payload?.sourceId || ""))) {
+    if ([MMC_CONTACT_LIST_SOURCE_ID, VHH_CONTACT_LIST_SOURCE_ID].includes(String(payload?.sourceId || ""))) {
       const sourceDate = automationSourceDate(payload?.sourceDate);
       if (sourceDate) payload = { ...payload, sourceDate };
     }
@@ -141,7 +142,7 @@ function contactAllocationBytes(extract) {
 
 function contactPublicationEnabled(env, sourceId) {
   if (String(env.FACILITY_SHARED_CONTACTS_BUILD_ENABLED || "").toLowerCase() !== "true") return false;
-  const sources = sourceId === DDH_CONTACT_LIST_SOURCE_ID ? ["ddh"] : sourceId === "mmc-shift-allocations" ? ["mmc", "mch"] : sourceId === VHH_CONTACT_LIST_SOURCE_ID ? ["vhh"] : [];
+  const sources = sourceId === DDH_CONTACT_LIST_SOURCE_ID ? ["ddh"] : sourceId === MMC_CONTACT_LIST_SOURCE_ID ? ["mmc", "mch"] : sourceId === VHH_CONTACT_LIST_SOURCE_ID ? ["vhh"] : [];
   return facilityBuildSources(env, sources).length > 0;
 }
 

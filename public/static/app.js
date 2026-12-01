@@ -8,7 +8,7 @@ import {coverageNoticeRanges, routineCalendarStatus} from './roster-coverage-not
 import { createRosterComparisonCache } from './roster-comparison-cache.js?v=20261014-final3';
 import { comparisonWorkingEvent, comparisonIntervalMatches } from './comparison-policy.js';
 const rosterComparisonCache = createRosterComparisonCache();
-import {contactSyncWarning} from './contact-sync-status.js';
+import {contactSyncWarning} from './contact-sync-status.js?v=20261201-mmc-roster';
 import { onShiftLaunchWindow } from "./shift-launch-policy.js";
 import { identityReviewMarkup, mountIdentityReview } from './identity-review-ui.js?v=20261018-requests5';
 let currentIdentityReviewEnabled = false;
@@ -42,7 +42,7 @@ import {
   setParserExtensions,
   sourceNames,
 } from "./roster.js?v=20261103-mmc-afc";
-import { attachContactAllocations, contactAllocationCandidates, partitionDdhNightReview, ddhNightReviewWindow, mergeContactResolutionRefresh, contactExtractHasExpired, contactOperationalDate, contactStream } from "./contact-allocations.js?v=20261117-namesake-matching";
+import { attachContactAllocations, contactAllocationCandidates, partitionDdhNightReview, ddhNightReviewWindow, mergeContactResolutionRefresh, contactExtractHasExpired, contactOperationalDate, contactStream } from "./contact-allocations.js?v=20261201-mmc-roster";
 import { loadFacilitySnapshot, storeFacilitySnapshot } from "./facility-snapshot-cache.js";
 
 const AUTOMATIC_ROSTER_INSIGHT_WARMUP_ENABLED = false;
@@ -11262,9 +11262,9 @@ async function refreshFacilityOverviewContactList() {
     await loadFacilityOverviewOnShift();
     return;
   }
-  // VHH allocations expire at each person's rostered finish even when the
-  // workbook and contact revision remain unchanged or the refresh fails.
-  if (["VHH", "DDH"].includes(String(facilityOverviewState.facilityKey).toUpperCase())) {
+  // Shift windows advance even when the contact revision stays unchanged or
+  // the refresh fails.
+  if (["VHH", "DDH"].includes(String(facilityOverviewState.facilityKey).toUpperCase()) || facilityOverviewState.contactList?.worksheetDate !== undefined) {
     const content = renderFacilityOverviewOnShiftResults(facilityOverviewState.onShiftData || []);
     if (content !== facilityOverviewState.content) {
       facilityOverviewState.content = content;

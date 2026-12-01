@@ -1,8 +1,9 @@
 # MMC live contact allocations
 
-The On shift view accepts a short-lived, doctors-only extract from `SHIFT ALLOCATIONS.xlsx`.
-It does not use the workbook as a staff directory and will only display an extract for its
-matching roster date. The extract expires at 10:00 Melbourne time on the following day.
+The On shift view accepts a short-lived doctors-only extract from `SHIFT ALLOCATIONS.xlsx`.
+The worksheet date can be blank, invalid, or out of date. A correctly dated extract uses
+the existing date match. The shared reader can also verify a recently updated shift block
+against the current and previous published rosters for that ED.
 
 ## Excel Office Script
 
@@ -38,8 +39,16 @@ Body shape:
 }
 ```
 
-The endpoint retains only one contact extract. A successful JSON import deletes the legacy
-workbook object for this source.
+The current Office Script and Power Automate payload can be used as-is. The feed publishes
+the latest extract independently of the worksheet date and tracks changes to each site's AM,
+PM and Night rows. Repeat extraction and date-only changes do not refresh untouched shifts.
+
+Automatic fallback needs at least two distinct, unambiguous roster matches specific to the
+requested date and more such matches than the previous comparable shift has. A clear
+individual match with insufficient shift evidence goes to review. An entry that plausibly
+belongs to the previous shift also requires confirmation. Inferred assignments and
+corrections use the roster date. Night entries stay with the roster for the date the shift
+started and expire at 09:00 Melbourne time the next morning.
 
 ## Inserted SSU Intern row — 9 October 2026
 

@@ -78,8 +78,10 @@ assert.doesNotMatch(contactExtractSource, /VHH_AUTOMATION_TOKEN/,
   "VHH roster credentials must remain outside the general contact endpoint");
 assert.match(stateSource, /action === "queryFacilityOverviewContactList"[\s\S]*loadLiveContactListForOnShift/,
   "the UI should have a lightweight contact-only refresh action");
+const accountStateHandler = stateSource.slice(stateSource.indexOf("async function handleAccountStateRequest"));
 assert.ok(
-  stateSource.indexOf('action === "queryFacilityOverviewContactList" && body?.contactAccessToken') < stateSource.indexOf("await verifyD1Account"),
+  accountStateHandler.includes('action === "queryFacilityOverviewContactList" && body?.contactAccessToken')
+    && accountStateHandler.indexOf('action === "queryFacilityOverviewContactList" && body?.contactAccessToken') < accountStateHandler.indexOf("await verifyD1Account"),
   "short-lived contact refresh tokens must be handled before D1 account authentication",
 );
 assert.match(stateSource, /refreshPublishedFacilityContactsWithToken[\s\S]*verifyFacilityContactAccessToken[\s\S]*loadPublishedFacilityContacts/,

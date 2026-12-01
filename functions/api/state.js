@@ -2936,6 +2936,9 @@ async function loadLiveContactListForOnShift(context, { date, facilityKeys = [] 
         invalidExtract = true;
         continue;
       }
+      // Undated MMC extracts are resolved against published roster days by the
+      // shared reader. The legacy reader must not delete them as expired.
+      if (!extract.sourceDate) continue;
       // Older DDH flow runs used midnight as the date boundary. Correct those
       // already-stored JSON extracts as well as new ingestion.
       if (sourceId === DDH_CONTACT_LIST_SOURCE_ID) {
