@@ -44,6 +44,7 @@ const designationCases = [
   ["T", "Clinical Support", "", "", true, "", "SMS"],
   ["AM SMS", "AM SMS", "08:00", "17:30", false, "VHH", "SMS"],
   ["AM REG", "AM Reg", "08:00", "17:30", false, "VHH", "Junior Registrar"],
+  ["AM REG/SRMO", "AM Reg", "08:00", "17:30", false, "VHH", "Junior Registrar"],
   ["SSU HMO (8-4)", "SSU HMO", "08:00", "16:00", false, "VHH", "HMO"],
   ["AM JMS", "AM JMS", "08:00", "17:30", false, "VHH", "Junior Registrar"],
   ["SWING", "Swing", "10:00", "19:30", false, "VHH", "SMS"],

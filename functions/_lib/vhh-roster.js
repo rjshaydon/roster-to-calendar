@@ -8,11 +8,13 @@ const MAX_ASSIGNMENTS_PER_ROW = 14;
 const VHH_LOCATION = "Victorian Heart Hospital, 631 Blackburn Road, Clayton VIC 3168, Australia";
 const COMMA_NAME = /([A-Za-z][A-Za-z'’.-]*(?:[ \t]+[A-Za-z][A-Za-z'’.-]*)*),[ \t]*([A-Za-z][A-Za-z'’.-]*(?:[ \t]+[A-Za-z][A-Za-z'’.-]*)*)/g;
 
+const AM_REG_SHIFT = shift("AM Reg", "Junior Registrar", "08:00", "17:30");
 const SHIFT_DEFINITIONS = new Map([
   ["CST", shift("Clinical Support", "SMS", "", "", false)],
   ["T", shift("Clinical Support", "SMS", "", "", false)],
   ["AM SMS", shift("AM SMS", "SMS", "08:00", "17:30")],
-  ["AM REG", shift("AM Reg", "Junior Registrar", "08:00", "17:30")],
+  ["AM REG", AM_REG_SHIFT],
+  ["AM REG/SRMO", AM_REG_SHIFT],
   ["SSU HMO (8-4)", shift("SSU HMO", "HMO", "08:00", "16:00")],
   ["AM JMS", shift("AM JMS", "Junior Registrar", "08:00", "17:30")],
   ["PM SMS", shift("PM SMS", "SMS", "14:30", "00:00")],
